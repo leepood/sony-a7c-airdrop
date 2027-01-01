@@ -1,0 +1,25 @@
+[package]
+name = "a7c-airdrop"
+version = "0.1.0"
+edition = "2021"
+description = "In-camera Apple AirDrop sender for Sony ILCE-7C FW 2.00 (Broadcom BCM4339 / Linux 3.0.27)"
+license = "AGPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+openjp2 = { version = "0.7.2", default-features = false }
+owly-airdrop = { git = "https://github.com/t4t5/owly", rev = "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", default-features = false }
+owly-awdl = { git = "https://github.com/t4t5/owly", rev = "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+zune-jpeg = "0.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

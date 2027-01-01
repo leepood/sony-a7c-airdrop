@@ -1,0 +1,21 @@
+# Rust & SMOD build artifacts
+/target/
+/mod/build/
+/dist/
+
+# Local RE / firmware pulls / virtualenvs (never commit proprietary binaries)
+/re/
+/fw_pull/
+/.re-venv/
+
+# Python & OS metadata
+__pycache__/
+*.py[cod]
+.DS_Store
+._*
+
+# Local test media
+test_*.jpg
+test_*.jpeg
+*.ARW
+*.arw
