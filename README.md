@@ -2,6 +2,10 @@
 
 **适用于索尼 α7C 一代（`ILCE-7C` FW `2.00`）的机内原生 Apple AirDrop 隔空投送插件**
 
+<p align="center">
+  <img src="docs/images/cover.jpg" alt="索尼 α7C 实现隔空投送" width="420">
+</p>
+
 无需安装手机 App、无需切换 Wi-Fi 热点、**零改写相机固件 / Flash**——在相机回放照片时直接按 **`Fn`**，即可将单张或多张 **JPEG / RAW (`.ARW`)** 照片通过原生 Apple AirDrop（BLE 唤醒 + 5 GHz AWDL + HTTPS/TLS）直接发送到 iPhone / iPad / Mac。
 
 ## 实机效果预览
