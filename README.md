@@ -18,7 +18,7 @@
 
 ## 核心特性
 
-- **零刷机、纯 SD 卡运行 & 开机默认开启**：仅在 SD 卡存放两个文件（`SD:/mods/AirDrop.mod` 与 `SD:/airdrop/a7c-airdrop`），运行时全部在易失性内存 `tmpfs` 中执行，拔卡重启即完全还原；基于 `FLAG_AUTO_ON`（配合 `sony-a7c-open-plugin v1.2.0+`）开机自动启用，无需每次手动进 Mods 菜单开关。
+- **零刷机、纯 SD 卡运行 & 开机自动启用**：仅在 SD 卡存放两个文件（`SD:/mods/AirDrop.mod` 与 `SD:/airdrop/a7c-airdrop`），运行时全部在易失性内存 `tmpfs` 中执行，拔卡重启即完全还原；基于 `FLAG_AUTO_ON`（配合 `sony-a7c-open-plugin v1.2.0+`），冷启动后按一次 `MENU` 唤醒底座即自动开启，无需进 Mods 菜单手动开关。
 - **照片 & 视频全格式支持**：支持 **JPEG / RAW (`.ARW`) / `.HIF`** 以及 **Sony XAVC S (`.MP4`) / `.MOV` / AVCHD (`.MTS`)** 视频；视频自动提取 `M4ROOT/THMBNL/*T01.JPG` 缩略图并叠加播放角标作为 iOS 弹窗预览，流式传输大文件不占内存，且全程支持 `MENU` 随时取消。
 - **连拍组（Burst Group）一键发送**：回放中停在连拍堆叠封面上按 `Fn` 时，自动扫描同组连拍张数，提供 **「发送本组连拍（N 张）」** 与 **「仅发送封面首张」** 快捷选项。
 - **记住上次目标 & 极速直连**：发送成功后自动记住目标设备（MAC、5 GHz 信道、AWDL 名称与设备类型），下次按 `Fn` 优先精准探测目标设备、自动跳过无关设备并零点击发起传输；按 `▼` 或 5 秒未发现自动切回完整设备列表（亦支持可选 `SD:/airdrop/target.txt` 实现冷启动默认直连）。
@@ -62,7 +62,7 @@
    ```bash
    python3 scripts/prepare_sd_airdrop.py --sd-dir /Volumes/Untitled
    ```
-4. 安全弹出 SD 卡并插入相机，重新装电池冷启动后 `AirDrop` 会**默认自动开启**（也可随时在 **MENU → Mods → `AirDrop`** 手动开关）。
+4. 安全弹出 SD 卡并插入相机，重新装电池冷启动后等待约 10～20 秒，**按一下 `MENU` 键（唤醒 `sony-a7c-open-plugin` 底座加载插件）再退出**，`AirDrop` 就会自动生效，无需进 Mods 菜单手动开关（后续也可随时在 **MENU → Mods → `AirDrop`** 中手动开关）。
 
 ---
 
