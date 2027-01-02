@@ -22,6 +22,7 @@ const FASTEST: u64 = 2_000;
 const ORDER: u64 = 25_000;
 const REORDER: u64 = 8;
 const SILENCE: u64 = 500_000;
+const PERSIST: u64 = 500_000;
 const FORGOTTEN: u64 = 2_000_000;
 const GONE: u64 = 60_000_000;
 const CLOSED_IDLE: u64 = 5_000_000;
@@ -253,6 +254,9 @@ impl Relay {
                     } else if one.has_held() {
                         let rem = FORGOTTEN.saturating_sub(now.since(one.moved));
                         bump(rem.max(WAKE_MIN));
+                    } else if one.zero_window_stalled() {
+                        let rem = PERSIST.saturating_sub(now.since(one.active));
+                        bump(rem.max(WAKE_MIN));
                     }
                 }
                 Some(w) => bump(w.max(WAKE_MIN)),
@@ -377,6 +381,14 @@ impl Connection {
             }
         }
         false
+    }
+
+    fn zero_window_stalled(&self) -> bool {
+        self.ready
+            && self
+                .segments
+                .iter()
+                .any(|seg| seg.state == State::Waits && after(seg.end, self.edge))
     }
 
     fn in_flight_bytes(&self) -> u64 {
@@ -518,6 +530,22 @@ impl Connection {
                 due.push(seg.packet.clone());
                 free -= 1;
             }
+        }
+        // RFC 9293 Zero-Window Probe: if peer closed rwnd and dropped the window-update ACK,
+        // periodically send a 0-byte ACK at went-1 so peer immediately replies with its current rwnd.
+        if on_way == 0
+            && free == self.limit
+            && self.zero_window_stalled()
+            && now.since(self.active) >= PERSIST
+        {
+            due.push(tcp::probe_to_peer(
+                &self.template,
+                self.host,
+                self.device,
+                self.went.wrapping_sub(1),
+                self.has,
+                self.window(),
+            ));
         }
         again
     }

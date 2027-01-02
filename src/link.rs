@@ -108,7 +108,10 @@ impl Link {
             shared: Arc::clone(&shared),
         };
 
-        let thread = std::thread::Builder::new().name("awdl-link".into()).spawn(move || {
+        let thread = std::thread::Builder::new()
+            .name("awdl-link".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
             let result = work.run();
             work.radio.set_rate(Rate::Auto);
             let stats = work.node.stats();

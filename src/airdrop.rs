@@ -3,11 +3,11 @@
 
 use crate::{
     archive::{self, StreamEntry},
-    link::Link,
+    link::{Link, PeerSnapshot},
     sys, tls,
     tunnel::TunnelKind,
     wake::Wake,
-    wifi::{self, WifiSession},
+    wifi::{self, LastTarget, WifiSession},
 };
 use anyhow::{bail, ensure, Context, Result};
 use owly_airdrop::proto::{
@@ -23,11 +23,14 @@ use owly_airdrop::proto::{
 use owly_awdl::MacAddr;
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufWriter, ErrorKind, Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{SocketAddr, SocketAddrV6},
     os::fd::AsRawFd,
-    path::PathBuf,
-    sync::mpsc,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -42,7 +45,7 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTO_SNIFF_FIRST_CH: Duration = Duration::from_millis(3500);
 const AUTO_SNIFF_NEXT_CH: Duration = Duration::from_millis(2500);
 const SNIFF_POLL: Duration = Duration::from_millis(50);
-const MAX_CONCURRENT_DISCOVER: usize = 3;
+const MAX_CONCURRENT_DISCOVER: usize = 4;
 /// Rotate candidate channel quickly when 0 active peers are heard on the current channel.
 pub const AUTO_ROTATE_EMPTY: Duration = Duration::from_secs(6);
 /// When valid AWDL peers ARE actively heard on the current channel, allow multiple /Discover retries
@@ -78,7 +81,16 @@ pub fn peer_addr(link: &Link, mac: MacAddr) -> SocketAddr {
     SocketAddrV6::new(mac.link_local(), AIRDROP_PORT, 0, link.index()).into()
 }
 
-/// UTI mapping extending `owly_airdrop::proto::sender::uti` with Sony RAW / HEIF camera formats.
+/// Returns true for supported camera video formats.
+pub fn is_video_name(name: &str) -> bool {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "mts" | "m2ts")
+}
+
+/// UTI mapping extending `owly_airdrop::proto::sender::uti` with Sony photo & video formats.
 fn airdrop_uti(name: &str) -> &'static str {
     let ext = name
         .rsplit_once('.')
@@ -86,33 +98,50 @@ fn airdrop_uti(name: &str) -> &'static str {
         .unwrap_or_default();
     match ext.as_str() {
         "arw" => "com.sony.arw-raw-image",
-        "hif" => "public.heif",
+        "hif" | "heic" => "public.heif",
         "dng" => "com.adobe.raw-image",
+        "mp4" | "m4v" => "public.mpeg-4",
+        "mov" => "com.apple.quicktime-movie",
+        "mts" | "m2ts" => "public.mpeg-2-transport-stream",
         _ => uti(name, false),
     }
 }
 
 /// Run `/Discover` and close the TLS stream immediately (Apple `sharingd` expects a fresh
 /// TLS connection for `/Ask` -> `/Upload`).
-pub fn query_discover(addr: SocketAddr) -> Result<String> {
-    let mut stream = tls::open(addr, DISCOVER_TIMEOUT)?;
-    stream.write_all(&discover_request())?;
-    stream.flush()?;
+pub fn query_discover_cancellable(
+    addr: SocketAddr,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> Result<String> {
+    let mut stream = tls::open_cancellable(addr, DISCOVER_TIMEOUT, &mut is_cancelled)?;
+    stream.sock.set_read_timeout(Some(TICK))?;
+    write_tls_cancellable(&mut stream, &discover_request(), &mut is_cancelled)?;
     let mut reader = ResponseReader::new();
     let mut buf = [0u8; 4096];
     let deadline = Instant::now() + DISCOVER_TIMEOUT;
     let resp = loop {
+        ensure!(!is_cancelled(), "已取消");
         ensure!(
             Instant::now() < deadline,
             "Discover response timed out after {}s",
             DISCOVER_TIMEOUT.as_secs()
         );
-        let n = stream.read(&mut buf)?;
-        if n == 0 {
-            break reader.receive_eof()?;
-        }
-        if let Some(done) = reader.receive(&buf[..n])? {
-            break done;
+        match stream.read(&mut buf) {
+            Ok(0) => break reader.receive_eof()?,
+            Ok(n) => {
+                if let Some(done) = reader.receive(&buf[..n])? {
+                    break done;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
         }
     };
     let parsed = parse_discover_response(&resp).context("missing Discover response fields")?;
@@ -140,9 +169,16 @@ pub type DiscoverResult = (MacAddr, Result<String>, Duration);
 pub struct DiscoverPool {
     tx: mpsc::Sender<DiscoverResult>,
     rx: mpsc::Receiver<DiscoverResult>,
+    stop: Arc<AtomicBool>,
     in_flight: HashSet<MacAddr>,
     discovered: HashSet<MacAddr>,
     backoff: HashMap<MacAddr, (u32, Instant)>,
+}
+
+impl Drop for DiscoverPool {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl DiscoverPool {
@@ -151,6 +187,7 @@ impl DiscoverPool {
         Self {
             tx,
             rx,
+            stop: Arc::new(AtomicBool::new(false)),
             in_flight: HashSet::new(),
             discovered: HashSet::new(),
             backoff: HashMap::new(),
@@ -158,9 +195,11 @@ impl DiscoverPool {
     }
 
     pub fn reset(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.tx = tx;
         self.rx = rx;
+        self.stop = Arc::new(AtomicBool::new(false));
         self.in_flight.clear();
         self.discovered.clear();
         self.backoff.clear();
@@ -168,10 +207,57 @@ impl DiscoverPool {
 
     /// Schedule `/Discover` probes for eligible valid peers (max `MAX_CONCURRENT_DISCOVER` in flight).
     pub fn schedule(&mut self, link: &Link, peers: &[MacAddr]) {
+        self.schedule_prioritized(link, peers, &[], None, false);
+    }
+
+    /// Priority-aware `/Discover` scheduler: probes the remembered target (by MAC, AWDL name,
+    /// then device class) FIRST. When `focused_only` is true, avoids wasting airtime/TLS slots
+    /// on unrelated devices (e.g. Macs) while waiting for the remembered receiver.
+    pub fn schedule_prioritized(
+        &mut self,
+        link: &Link,
+        peers: &[MacAddr],
+        snaps: &[PeerSnapshot],
+        pref: Option<&LastTarget>,
+        focused_only: bool,
+    ) {
         let now = Instant::now();
-        for &mac in peers {
+        let rank_of = |mac: MacAddr| -> u8 {
+            let Some(p) = pref else { return 3; };
+            if p.mac == Some(mac) {
+                return 0;
+            }
+            if let Some(s) = snaps.iter().find(|s| s.mac == mac) {
+                if !p.awdl_name.is_empty() && s.name == p.awdl_name {
+                    return 1;
+                }
+                if !p.name.is_empty() && !s.name.is_empty() && s.name.eq_ignore_ascii_case(&p.name) {
+                    return 1;
+                }
+                if p.devclass != 0 && s.devclass == p.devclass {
+                    return 2;
+                }
+            }
+            3
+        };
+
+        let mut ranked: Vec<(u8, MacAddr)> = peers.iter().map(|&m| (rank_of(m), m)).collect();
+        ranked.sort_by_key(|&(r, _)| r);
+
+        let has_direct_match = ranked.iter().any(|&(r, _)| r <= 1);
+        let has_class_match = ranked.iter().any(|&(r, _)| r <= 2);
+
+        for (rank, mac) in ranked {
             if self.in_flight.len() >= MAX_CONCURRENT_DISCOVER {
                 break;
+            }
+            if focused_only && pref.is_some() {
+                if has_direct_match && rank > 1 {
+                    break;
+                }
+                if !has_direct_match && has_class_match && rank > 2 {
+                    break;
+                }
             }
             if self.discovered.contains(&mac) || self.in_flight.contains(&mac) {
                 continue;
@@ -182,15 +268,21 @@ impl DiscoverPool {
                 }
             }
             self.in_flight.insert(mac);
-            eprintln!("[airdrop] AWDL peer valid: {mac} — querying /Discover...");
+            eprintln!("[airdrop] AWDL peer valid: {mac} (prio={rank}) — querying /Discover...");
             let addr = peer_addr(link, mac);
             let tx = self.tx.clone();
-            let spawned = std::thread::Builder::new().name("discover".into()).spawn(move || {
-                let t0 = Instant::now();
-                let res = query_discover(addr);
-                let dt = t0.elapsed();
-                let _ = tx.send((mac, res, dt));
-            });
+            let stop = Arc::clone(&self.stop);
+            let spawned = std::thread::Builder::new()
+                .name("discover".into())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let t0 = Instant::now();
+                    let res = query_discover_cancellable(addr, || {
+                        stop.load(Ordering::Relaxed) || crate::shutdown_requested()
+                    });
+                    let dt = t0.elapsed();
+                    let _ = tx.send((mac, res, dt));
+                });
             if spawned.is_err() {
                 self.in_flight.remove(&mac);
             }
@@ -426,6 +518,7 @@ impl ActiveSession {
         opts: &Options,
         target_mac: MacAddr,
         mut on_status: impl FnMut(&str),
+        mut is_cancelled: impl FnMut() -> bool,
     ) -> Result<Self> {
         if opts.channel != ChannelMode::Auto || !opts.manage_wifi || self.channel != 6 {
             return Ok(self);
@@ -444,6 +537,7 @@ impl ActiveSession {
             return Ok(self);
         };
 
+        ensure!(!is_cancelled(), "已取消");
         eprintln!(
             "[airdrop] Peer {target_mac} found on ch 6 advertises 5G ch {best_5g} (slots: ch149={c149}, ch44={c44}) — upgrading..."
         );
@@ -451,36 +545,89 @@ impl ActiveSession {
         if let Some(ref w) = self.wake {
             w.hold();
         }
-        let upgraded = self.into_channel(opts, best_5g)?;
-        upgraded.link.keep_awake(target_mac);
-        let t0 = Instant::now();
+        let ActiveSession {
+            _wifi,
+            wake,
+            link,
+            channel: old_ch,
+        } = self;
+        let rep = link.close();
+        eprintln!("[airdrop] Rotating channel {old_ch} -> {best_5g} (prev: {rep})");
+
+        let try_5g = (|| -> Result<Link> {
+            if let Some(ref w) = _wifi {
+                w.configure_awdl_channel(best_5g)?;
+            }
+            Link::open(&opts.iface, best_5g, &opts.camera_name, opts.tunnel)
+        })();
+
         let budget = Duration::from_millis(3500);
-        while t0.elapsed() < budget && !crate::shutdown_requested() {
-            if upgraded.link.peers().unwrap_or_default().contains(&target_mac) {
+        match try_5g {
+            Ok(link_5g) => {
+                let upgraded = Self {
+                    _wifi,
+                    wake,
+                    link: link_5g,
+                    channel: best_5g,
+                };
+                upgraded.link.keep_awake(target_mac);
+                let t0 = Instant::now();
+                while t0.elapsed() < budget && !is_cancelled() {
+                    if upgraded.link.peers().unwrap_or_default().contains(&target_mac) {
+                        eprintln!(
+                            "[airdrop] Upgraded ch 6 -> 5G ch {best_5g} for {target_mac} in {:.2}s!",
+                            t0.elapsed().as_secs_f32()
+                        );
+                        wifi::save_cached_channel(best_5g);
+                        return Ok(upgraded);
+                    }
+                    std::thread::sleep(SNIFF_POLL);
+                }
+                ensure!(!is_cancelled(), "已取消");
                 eprintln!(
-                    "[airdrop] Upgraded ch 6 -> 5G ch {best_5g} for {target_mac} in {:.2}s!",
+                    "[airdrop] 5G ch {best_5g} did not see {target_mac} within {:.1}s; falling back to ch 6",
                     t0.elapsed().as_secs_f32()
                 );
-                wifi::save_cached_channel(best_5g);
-                return Ok(upgraded);
+                on_status("回退 2.4G 信道 6...");
+                let fallback = upgraded.into_channel(opts, 6)?;
+                fallback.link.keep_awake(target_mac);
+                let t1 = Instant::now();
+                while t1.elapsed() < budget && !is_cancelled() {
+                    if fallback.link.peers().unwrap_or_default().contains(&target_mac) {
+                        break;
+                    }
+                    std::thread::sleep(SNIFF_POLL);
+                }
+                ensure!(!is_cancelled(), "已取消");
+                Ok(fallback)
             }
-            std::thread::sleep(SNIFF_POLL);
-        }
-        eprintln!(
-            "[airdrop] 5G ch {best_5g} did not see {target_mac} within {:.1}s; falling back to ch 6",
-            t0.elapsed().as_secs_f32()
-        );
-        on_status("回退 2.4G 信道 6...");
-        let fallback = upgraded.into_channel(opts, 6)?;
-        fallback.link.keep_awake(target_mac);
-        let t1 = Instant::now();
-        while t1.elapsed() < budget && !crate::shutdown_requested() {
-            if fallback.link.peers().unwrap_or_default().contains(&target_mac) {
-                break;
+            Err(err) => {
+                eprintln!(
+                    "[airdrop] 5G ch {best_5g} setup failed ({err:#}); falling back to ch 6"
+                );
+                on_status("回退 2.4G 信道 6...");
+                if let Some(ref w) = _wifi {
+                    w.configure_awdl_channel(6)?;
+                }
+                let link_6 = Link::open(&opts.iface, 6, &opts.camera_name, opts.tunnel)?;
+                let fallback = Self {
+                    _wifi,
+                    wake,
+                    link: link_6,
+                    channel: 6,
+                };
+                fallback.link.keep_awake(target_mac);
+                let t1 = Instant::now();
+                while t1.elapsed() < budget && !is_cancelled() {
+                    if fallback.link.peers().unwrap_or_default().contains(&target_mac) {
+                        break;
+                    }
+                    std::thread::sleep(SNIFF_POLL);
+                }
+                ensure!(!is_cancelled(), "已取消");
+                Ok(fallback)
             }
-            std::thread::sleep(SNIFF_POLL);
         }
-        Ok(fallback)
     }
 
     pub fn close(self) -> String {
@@ -600,9 +747,14 @@ pub fn send_files(opts: &Options, target: &str, paths: &[PathBuf]) -> Result<()>
     let chosen = find_target(&mut session, opts, &target_lower, auto_pick);
     let result = chosen.and_then(|dev| {
         if let Some(s) = session.take() {
-            session = Some(s.maybe_upgrade_to_5g(opts, dev.mac, |msg| {
-                eprintln!("[airdrop] {msg}");
-            })?);
+            session = Some(s.maybe_upgrade_to_5g(
+                opts,
+                dev.mac,
+                |msg| {
+                    eprintln!("[airdrop] {msg}");
+                },
+                crate::shutdown_requested,
+            )?);
         }
         let sess = session.as_ref().context("AWDL session closed during search")?;
         wifi::save_cached_channel(sess.channel);
@@ -624,14 +776,9 @@ pub fn send_files(opts: &Options, target: &str, paths: &[PathBuf]) -> Result<()>
         let file_icon = {
             let mut thumbs = Vec::with_capacity(3);
             for item in items.iter().take(3) {
-                if let Ok(mut f) = std::fs::File::open(&item.path) {
-                    let mut head = vec![0u8; 65536];
-                    if let Ok(n) = f.read(&mut head) {
-                        head.truncate(n);
-                        if let Some(rgb) = decode_exif_thumb_rgb(&head, item.size) {
-                            thumbs.push(rgb);
-                        }
-                    }
+                let head = read_cli_thumb_head(&item.path, &item.name);
+                if let Some(rgb) = decode_media_thumb_rgb(&item.name, &head, item.size) {
+                    thumbs.push(rgb);
                 }
             }
             encode_thumbs_as_jp2(&thumbs)
@@ -663,11 +810,18 @@ pub fn send_files(opts: &Options, target: &str, paths: &[PathBuf]) -> Result<()>
                     done,
                     total,
                     kbps,
+                    eta_secs,
                 } => {
                     if pct != last_pct && (pct % 10 == 0 || pct == 100) {
                         last_pct = pct;
-                        eprintln!("[airdrop] Progress: {pct}% ({done}/{total} files, {kbps:.1} KB/s)");
+                        eprintln!(
+                            "[airdrop] Progress: {pct}% ({done}/{total} files, {kbps:.1} KB/s, eta={eta_secs}s)"
+                        );
                     }
+                    Ok(())
+                }
+                TransferEvent::Saving => {
+                    eprintln!("[airdrop] Upload drained — waiting for Apple device to save...");
                     Ok(())
                 }
             },
@@ -746,6 +900,35 @@ fn find_target(
     bail!("no matching AirDrop receiver found within {search_secs}s (make sure iPhone/Mac AirDrop is set to 'Everyone for 10 Minutes')")
 }
 
+fn read_cli_thumb_head(path: &Path, name: &str) -> Vec<u8> {
+    const MAX_VIDEO_HEAD: u64 = 384 * 1024;
+    if is_video_name(name) {
+        if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str()))
+        {
+            if let Some(root) = parent.parent() {
+                for cand in [
+                    root.join("THMBNL").join(format!("{stem}T01.JPG")),
+                    root.join("THMBNL").join(format!("{stem}T01.jpg")),
+                    parent.join(format!("{stem}T01.JPG")),
+                ] {
+                    if let Ok(f) = std::fs::File::open(&cand) {
+                        let mut buf = Vec::new();
+                        if f.take(MAX_VIDEO_HEAD).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                            return buf;
+                        }
+                    }
+                }
+            }
+        }
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(65536).read_to_end(&mut buf);
+    }
+    buf
+}
+
 fn connect_with_retry(
     addr: SocketAddr,
     is_cancelled: &mut dyn FnMut() -> bool,
@@ -753,16 +936,94 @@ fn connect_with_retry(
     for attempt in 1..=CONNECT_TRIES {
         ensure!(!is_cancelled(), "已取消");
         eprintln!("[airdrop] TLS connecting to {addr} (attempt {attempt}/{CONNECT_TRIES})...");
-        match tls::open(addr, CONNECT_TIMEOUT) {
+        match tls::open_cancellable(addr, CONNECT_TIMEOUT, is_cancelled) {
             Ok(s) => return Ok(s),
             Err(err) if attempt < CONNECT_TRIES => {
+                ensure!(!is_cancelled(), "已取消");
                 eprintln!("[airdrop] connect attempt {attempt} failed: {err:#}");
-                std::thread::sleep(Duration::from_millis(400));
+                for _ in 0..4 {
+                    if is_cancelled() {
+                        bail!("已取消");
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
             Err(err) => return Err(err),
         }
     }
     unreachable!()
+}
+
+fn drain_tls_cancellable(
+    stream: &mut tls::Stream,
+    is_cancelled: &mut dyn FnMut() -> bool,
+) -> Result<()> {
+    let mut stall_start = Instant::now();
+    while stream.conn.wants_write() {
+        ensure!(!is_cancelled(), "用户已取消");
+        if peer_socket_broken(&stream.sock) {
+            bail!("对方中断了接收连接");
+        }
+        match stream.conn.write_tls(&mut stream.sock) {
+            Ok(0) => bail!("对方关闭了接收连接"),
+            Ok(_) => {
+                stall_start = Instant::now();
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if stall_start.elapsed() >= STALL_TIMEOUT {
+                    bail!("网络发送停滞超时");
+                }
+                let mut pfd = libc::pollfd {
+                    fd: stream.sock.as_raw_fd(),
+                    events: libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
+                    revents: 0,
+                };
+                // SAFETY: valid single pollfd struct.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+                if rc > 0
+                    && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                {
+                    bail!("对方中断了接收连接");
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn push_tls_cancellable(
+    stream: &mut tls::Stream,
+    mut data: &[u8],
+    is_cancelled: &mut dyn FnMut() -> bool,
+) -> Result<()> {
+    while !data.is_empty() {
+        let take = data.len().min(TLS_RECORD_CHUNK);
+        let n = stream.conn.writer().write(&data[..take])?;
+        if n > 0 {
+            data = &data[n..];
+        }
+        drain_tls_cancellable(stream, is_cancelled)?;
+    }
+    Ok(())
+}
+
+fn write_tls_cancellable(
+    stream: &mut tls::Stream,
+    data: &[u8],
+    is_cancelled: &mut dyn FnMut() -> bool,
+) -> Result<()> {
+    stream.sock.set_nonblocking(true)?;
+    let res = push_tls_cancellable(stream, data, is_cancelled);
+    let _ = stream.sock.set_nonblocking(false);
+    res
+}
+
+fn finalization_timeout(total_len: u64) -> Duration {
+    // 90s base + 5s per 64 MiB, capped at 240s, for iOS Photos finalization of large 4K videos.
+    let extra_secs = (total_len / (64 * 1024 * 1024)).saturating_mul(5);
+    Duration::from_secs((90 + extra_secs).min(240))
 }
 
 fn peer_socket_broken(sock: &std::net::TcpStream) -> bool {
@@ -785,7 +1046,9 @@ pub enum TransferEvent {
         done: usize,
         total: usize,
         kbps: f64,
+        eta_secs: u64,
     },
+    Saving,
 }
 
 /// Core AirDrop `/Ask` + `/Upload` state machine reusable by both CLI and daemon IPC.
@@ -837,6 +1100,8 @@ pub fn run_transfer(
 
     let mut deadline: Option<Instant> = None;
     let mut upload_started: Option<Instant> = None;
+    let mut last_unsent: Option<u64> = None;
+    let mut saving_notified = false;
     let mut timed_out = false;
     let mut asked_notified = false;
     let mut buf = [0u8; 4096];
@@ -849,20 +1114,27 @@ pub fn run_transfer(
                         if let Some(icon) = file_icon.take() {
                             eprintln!("[airdrop] Attaching FileIcon thumbnail ({} B) to /Ask", icon.len());
                             let ask = build_ask_with_icon(&cfg, &transfer_id, &offer, icon);
-                            stream.write_all(&ask)?;
+                            write_tls_cancellable(&mut stream, &ask, &mut is_cancelled)?;
                         } else {
-                            stream.write_all(&bytes)?;
+                            write_tls_cancellable(&mut stream, &bytes, &mut is_cancelled)?;
                         }
-                        stream.flush()?;
                         asked_notified = true;
                         on_event(TransferEvent::Asking)?;
                     } else {
-                        stream.write_all(&bytes)?;
-                        stream.flush()?;
+                        write_tls_cancellable(&mut stream, &bytes, &mut is_cancelled)?;
                     }
                 }
                 Action::SetTimer(after) => {
-                    deadline = after.map(|d| Instant::now() + d);
+                    deadline = after.map(|d| {
+                        // Large videos (100 MB - 4 GB) can take 20-120s for iOS Photos to finalize
+                        // after the final TCP byte arrives.
+                        let d = if upload_started.is_some() {
+                            d.max(finalization_timeout(total_len))
+                        } else {
+                            d
+                        };
+                        Instant::now() + d
+                    });
                 }
                 Action::Accepted => {
                     on_event(TransferEvent::Accepted)?;
@@ -876,52 +1148,75 @@ pub fn run_transfer(
                         entries.len(),
                         total_len
                     );
-                    let mut writer = BufWriter::with_capacity(UPLOAD_BUF_CAP, &mut stream);
-                    writer.write_all(&head)?;
-                    let mut left = total_len;
-                    let total_files = entries.len();
-                    let mut emit_fn = |piece: &[u8], done_files: usize| -> Result<()> {
-                        ensure!(!is_cancelled(), "用户已取消");
-                        if peer_socket_broken(&writer.get_ref().sock) {
-                            bail!("对方中断了接收连接");
-                        }
-                        left = left
-                            .checked_sub(piece.len() as u64)
-                            .context("archive length underflow")?;
-                        // Feed in 16 KiB slices so 65,540-byte DvZip chunks coalesce inside the 64 KiB
-                        // BufWriter instead of bypassing it and emitting 4-byte tail TLS records.
-                        for sub in piece.chunks(TLS_RECORD_CHUNK) {
-                            writer.write_all(sub)?;
-                        }
-                        let unsent =
-                            writer.buffer().len() as u64 + tls::unsent(&writer.get_ref().sock);
-                        let sent_wire = (total_len - left).saturating_sub(unsent);
-                        let pct = if total_len == 0 {
-                            100
-                        } else {
-                            ((sent_wire * 100) / total_len).min(99)
+                    stream.sock.set_nonblocking(true)?;
+                    let upload_res = (|| -> Result<()> {
+                        let mut plain = Vec::with_capacity(UPLOAD_BUF_CAP + TLS_RECORD_CHUNK);
+                        plain.extend_from_slice(&head);
+                        let mut left = total_len;
+                        let total_files = entries.len();
+                        let mut emit_fn = |piece: &[u8], done_files: usize| -> Result<()> {
+                            ensure!(!is_cancelled(), "用户已取消");
+                            if peer_socket_broken(&stream.sock) {
+                                bail!("对方中断了接收连接");
+                            }
+                            left = left
+                                .checked_sub(piece.len() as u64)
+                                .context("archive length underflow")?;
+                            // Coalesce into 64 KiB plaintext chunks before feeding 16 KiB TLS records
+                            // so 65,540-byte DvZip blocks do not emit tiny 4-byte tail records.
+                            plain.extend_from_slice(piece);
+                            while plain.len() >= UPLOAD_BUF_CAP {
+                                push_tls_cancellable(
+                                    &mut stream,
+                                    &plain[..UPLOAD_BUF_CAP],
+                                    &mut is_cancelled,
+                                )?;
+                                plain.drain(..UPLOAD_BUF_CAP);
+                            }
+                            let unsent = plain.len() as u64 + tls::unsent(&stream.sock);
+                            let sent_wire = (total_len - left).saturating_sub(unsent);
+                            let pct = if total_len == 0 {
+                                100
+                            } else {
+                                ((sent_wire * 100) / total_len).min(99)
+                            };
+                            let elapsed_s = t0.elapsed().as_secs_f64().max(0.01);
+                            let bps = sent_wire as f64 / elapsed_s;
+                            let kbps = bps / 1024.0;
+                            let rem = total_len.saturating_sub(sent_wire);
+                            let eta_secs = if sent_wire >= 64 * 1024 && bps > 1024.0 && rem > 0 {
+                                ((rem as f64 / bps).ceil() as u64).min(9999)
+                            } else {
+                                0
+                            };
+                            on_event(TransferEvent::Progress {
+                                pct,
+                                done: done_files,
+                                total: total_files,
+                                kbps,
+                                eta_secs,
+                            })?;
+                            Ok(())
                         };
-                        let kbps = sent_wire as f64
-                            / 1024.0
-                            / t0.elapsed().as_secs_f64().max(0.01);
-                        on_event(TransferEvent::Progress {
-                            pct,
-                            done: done_files,
-                            total: total_files,
-                            kbps,
-                        })?;
+                        write_archive(&mut emit_fn)?;
+                        ensure!(left == 0, "archive length mismatch: {left} bytes remaining");
+                        push_tls_cancellable(&mut stream, &plain, &mut is_cancelled)?;
+                        plain.clear();
                         Ok(())
-                    };
-                    write_archive(&mut emit_fn)?;
-                    ensure!(left == 0, "archive length mismatch: {left} bytes remaining");
-                    writer.flush()?;
-                    drop(writer);
+                    })();
+                    let _ = stream.sock.set_nonblocking(false);
+                    upload_res?;
                     let queued = tls::unsent(&stream.sock);
+                    last_unsent = Some(queued);
                     let secs = t0.elapsed().as_secs_f64().max(0.001);
                     eprintln!(
                         "[airdrop] Upload body queued ({total_len} B in {:.2}s, TIOCOUTQ={queued} B)",
                         secs
                     );
+                    if queued == 0 && !saving_notified {
+                        saving_notified = true;
+                        on_event(TransferEvent::Saving)?;
+                    }
                     transfer.upload_sent();
                 }
                 Action::Done(Outcome::Delivered) => {
@@ -933,6 +1228,7 @@ pub fn run_transfer(
                             done: entries.len(),
                             total: entries.len(),
                             kbps,
+                            eta_secs: 0,
                         });
                         eprintln!(
                             "[airdrop] SUCCESS! Delivered {} file(s) ({total_len} B in {:.2}s, {:.1} KB/s avg)",
@@ -980,21 +1276,36 @@ pub fn run_transfer(
                     // While draining kernel TCP send buffer before HTTP 200 arrives, keep progress advancing!
                     if let Some(t0) = upload_started {
                         let unsent = tls::unsent(&stream.sock);
-                        let sent_wire = total_len.saturating_sub(unsent);
-                        let pct = if total_len == 0 {
-                            100
-                        } else {
-                            ((sent_wire * 100) / total_len).min(99)
-                        };
-                        let kbps = sent_wire as f64
-                            / 1024.0
-                            / t0.elapsed().as_secs_f64().max(0.01);
-                        on_event(TransferEvent::Progress {
-                            pct,
-                            done: entries.len(),
-                            total: entries.len(),
-                            kbps,
-                        })?;
+                        if unsent > 0 {
+                            if last_unsent.is_none_or(|prev| unsent < prev) {
+                                last_unsent = Some(unsent);
+                                deadline = Some(Instant::now() + finalization_timeout(total_len));
+                            }
+                            let sent_wire = total_len.saturating_sub(unsent);
+                            let pct = if total_len == 0 {
+                                100
+                            } else {
+                                ((sent_wire * 100) / total_len).min(99)
+                            };
+                            let elapsed_s = t0.elapsed().as_secs_f64().max(0.01);
+                            let bps = sent_wire as f64 / elapsed_s;
+                            let kbps = bps / 1024.0;
+                            let eta_secs = if sent_wire >= 64 * 1024 && bps > 1024.0 {
+                                ((unsent as f64 / bps).ceil() as u64).min(9999)
+                            } else {
+                                0
+                            };
+                            on_event(TransferEvent::Progress {
+                                pct,
+                                done: entries.len(),
+                                total: entries.len(),
+                                kbps,
+                                eta_secs,
+                            })?;
+                        } else if !saving_notified {
+                            saving_notified = true;
+                            on_event(TransferEvent::Saving)?;
+                        }
                     }
                 }
                 ErrorKind::UnexpectedEof => transfer.receive_eof(),
@@ -1085,10 +1396,30 @@ pub struct RgbThumb {
 }
 
 /// Extract an embedded EXIF/TIFF IFD1 JPEG thumbnail (~8–20 KiB) from the first `<= 64 KiB` of a
-/// Sony `.JPG` or `.ARW` photo and decode it into an EXIF-oriented `RgbThumb`.
+/// Sony `.JPG` or `.ARW` photo (or a standalone companion video thumbnail JPEG) and decode it into
+/// an EXIF-oriented `RgbThumb`.
 pub fn decode_exif_thumb_rgb(head: &[u8], total_file_size: u64) -> Option<RgbThumb> {
     let (jpeg, orientation) = extract_exif_jpeg_raw(head, total_file_size)?;
     decode_jpeg_to_rgb(&jpeg, orientation)
+}
+
+/// Decode a photo or video thumbnail; for videos, overlays a crisp centered play badge on any
+/// companion JPEG frame, or synthesizes a sleek dark video card if no thumbnail JPEG is available.
+pub fn decode_media_thumb_rgb(name: &str, head: &[u8], total_file_size: u64) -> Option<RgbThumb> {
+    if is_video_name(name) {
+        if let Some(mut img) = decode_exif_thumb_rgb(head, total_file_size) {
+            overlay_play_badge(&mut img);
+            return Some(img);
+        }
+        return Some(synthesize_video_thumb());
+    }
+    decode_exif_thumb_rgb(head, total_file_size)
+}
+
+/// Convenience helper for single-item callers.
+pub fn extract_media_thumb_jp2(name: &str, head: &[u8], total_file_size: u64) -> Option<Vec<u8>> {
+    let thumb = decode_media_thumb_rgb(name, head, total_file_size)?;
+    encode_rgb_as_jp2(thumb.w, thumb.h, &thumb.rgb)
 }
 
 /// Encode 1 thumbnail directly or 2–3 thumbnails as an Apple-style fanned/stacked collage into
@@ -1104,14 +1435,8 @@ pub fn encode_thumbs_as_jp2(thumbs: &[RgbThumb]) -> Option<Vec<u8>> {
     }
 }
 
-/// Convenience helper for single-photo callers.
-pub fn extract_exif_jpeg_thumb(head: &[u8], total_file_size: u64) -> Option<Vec<u8>> {
-    let thumb = decode_exif_thumb_rgb(head, total_file_size)?;
-    encode_rgb_as_jp2(thumb.w, thumb.h, &thumb.rgb)
-}
-
 fn extract_exif_jpeg_raw(head: &[u8], total_file_size: u64) -> Option<(Vec<u8>, u16)> {
-    const MAX_ICON: usize = 64 * 1024;
+    const MAX_ICON: usize = 384 * 1024;
     if head.len() < 16 {
         return None;
     }
@@ -1155,12 +1480,19 @@ fn extract_exif_jpeg_raw(head: &[u8], total_file_size: u64) -> Option<(Vec<u8>, 
             }
             pos += seg_len;
         }
-        // Fallback: if the whole JPEG file itself is tiny (<= 64 KiB), use it directly.
-        if total_file_size <= MAX_ICON as u64
-            && head.len() == total_file_size as usize
-            && head.ends_with(&[0xff, 0xd9])
-        {
-            return Some((head.to_vec(), orientation));
+        // Fallback: if `head` itself is a complete standalone JPEG <= 384 KiB (either a small photo
+        // or a companion Sony video thumbnail `M4ROOT/THMBNL/*T01.JPG`), decode it directly
+        // while tolerating trailing zero-padding after EOI (`0xFF 0xD9`).
+        if head.len() <= MAX_ICON {
+            let trimmed_len = head
+                .iter()
+                .rposition(|&b| b != 0)
+                .map_or(0, |idx| idx + 1);
+            let trimmed = &head[..trimmed_len];
+            if trimmed.ends_with(&[0xff, 0xd9]) {
+                let _ = total_file_size;
+                return Some((trimmed.to_vec(), orientation));
+            }
         }
         return None;
     }
@@ -1270,13 +1602,14 @@ fn scan_embedded_jpeg(buf: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Decode a small EXIF JPEG thumbnail (<= 640px), apply EXIF orientation, and downsample to <= 540px.
+/// Decode an EXIF JPEG or companion video thumbnail (<= 1920px), apply EXIF orientation,
+/// and downsample to <= 320px for fast `.jp2` encoding.
 fn decode_jpeg_to_rgb(jpeg: &[u8], orientation: u16) -> Option<RgbThumb> {
     let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg));
     decoder.decode_headers().ok()?;
     let info = decoder.info()?;
     let (w, h) = (usize::from(info.width), usize::from(info.height));
-    if w == 0 || h == 0 || w > 640 || h > 640 {
+    if w == 0 || h == 0 || w > 1920 || h > 1920 {
         return None;
     }
     let raw = decoder.decode().ok()?;
@@ -1305,13 +1638,15 @@ fn decode_jpeg_to_rgb(jpeg: &[u8], orientation: u16) -> Option<RgbThumb> {
     let (rw, rh, oriented) = rotate_rgb(&rgb, w, h, orientation);
     drop(rgb);
 
-    let (fw, fh, final_rgb) = if rw > 540 || rh > 540 {
-        let nw = (rw / 2).max(1);
-        let nh = (rh / 2).max(1);
+    let max_dim = rw.max(rh);
+    let (fw, fh, final_rgb) = if max_dim > 320 {
+        let step = ((max_dim + 319) / 320).max(2);
+        let nw = (rw / step).max(1);
+        let nh = (rh / step).max(1);
         let mut ds = Vec::with_capacity(nw * nh * 3);
         for y in 0..nh {
             for x in 0..nw {
-                let off = ((y * 2) * rw + (x * 2)) * 3;
+                let off = ((y * step) * rw + (x * step)) * 3;
                 ds.extend_from_slice(&oriented[off..off + 3]);
             }
         }
@@ -1409,7 +1744,11 @@ fn draw_photo_card(
     let sd_rrect = |u: f32, v: f32, rx: f32, ry: f32, r: f32| -> f32 {
         let qx = u.abs() - (rx - r);
         let qy = v.abs() - (ry - r);
-        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+        if qx <= 0.0 && qy <= 0.0 {
+            qx.max(qy) - r
+        } else {
+            qx.max(0.0).hypot(qy.max(0.0)) - r
+        }
     };
 
     for y in y_min..=y_max {
@@ -1462,6 +1801,117 @@ fn draw_photo_card(
             }
         }
     }
+}
+
+/// Overlay an anti-aliased translucent dark circle + pure-white Play triangle on a video frame.
+fn overlay_play_badge(img: &mut RgbThumb) {
+    let (w, h) = (img.w, img.h);
+    if w < 32 || h < 32 {
+        return;
+    }
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let rad = (w.min(h) as f32 * 0.24).clamp(14.0, 46.0);
+    let ring = (rad * 0.08).max(1.5);
+
+    // Right-pointing equilateral play triangle slightly nudged right for optical centering.
+    let tx0 = cx - rad * 0.30;
+    let tx1 = cx + rad * 0.48;
+    let ty_half = rad * 0.44;
+    let p0 = (tx0, cy - ty_half);
+    let p1 = (tx0, cy + ty_half);
+    let p2 = (tx1, cy);
+
+    // Precompute outward unit normals for the 3 CCW (screen-space) edges so negative = inside.
+    let mk_edge = |a: (f32, f32), b: (f32, f32)| -> (f32, f32, f32, f32) {
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let inv = 1.0 / dx.hypot(dy).max(1e-4);
+        (a.0, a.1, -dy * inv, dx * inv)
+    };
+    let e0 = mk_edge(p0, p1);
+    let e1 = mk_edge(p1, p2);
+    let e2 = mk_edge(p2, p0);
+
+    let y0 = ((cy - rad - 2.0).floor() as isize).max(0) as usize;
+    let y1 = ((cy + rad + 2.0).ceil() as isize).min(h as isize - 1) as usize;
+    let x0 = ((cx - rad - 2.0).floor() as isize).max(0) as usize;
+    let x1 = ((cx + rad + 2.0).ceil() as isize).min(w as isize - 1) as usize;
+
+    for y in y0..=y1 {
+        let py = y as f32 + 0.5;
+        for x in x0..=x1 {
+            let px = x as f32 + 0.5;
+            let dist = (px - cx).hypot(py - cy);
+            if dist > rad + 1.0 {
+                continue;
+            }
+            let off = (y * w + x) * 3;
+            let cov = (rad + 0.5 - dist).clamp(0.0, 1.0);
+            // Dark frosted circle backdrop + crisp subtle white rim
+            let rim = (1.0 - ((dist - (rad - ring)).abs() / ring).clamp(0.0, 1.0)) * 0.55;
+            let bg_a = 0.52 * cov;
+            let mut r = img.rgb[off] as f32 * (1.0 - bg_a) + 14.0 * bg_a;
+            let mut g = img.rgb[off + 1] as f32 * (1.0 - bg_a) + 16.0 * bg_a;
+            let mut b = img.rgb[off + 2] as f32 * (1.0 - bg_a) + 20.0 * bg_a;
+            if rim > 0.01 {
+                let ra = rim * cov;
+                r = r * (1.0 - ra) + 255.0 * ra;
+                g = g * (1.0 - ra) + 255.0 * ra;
+                b = b * (1.0 - ra) + 255.0 * ra;
+            }
+            // Signed distance to interior of play triangle (negative = inside)
+            let d0 = (px - e0.0) * e0.2 + (py - e0.1) * e0.3;
+            let d1 = (px - e1.0) * e1.2 + (py - e1.1) * e1.3;
+            let d2 = (px - e2.0) * e2.2 + (py - e2.1) * e2.3;
+            let td = d0.max(d1).max(d2);
+            if td < 1.0 {
+                let tcov = (0.5 - td).clamp(0.0, 1.0) * 0.96;
+                r = r * (1.0 - tcov) + 255.0 * tcov;
+                g = g * (1.0 - tcov) + 255.0 * tcov;
+                b = b * (1.0 - tcov) + 255.0 * tcov;
+            }
+            img.rgb[off] = r.clamp(0.0, 255.0) as u8;
+            img.rgb[off + 1] = g.clamp(0.0, 255.0) as u8;
+            img.rgb[off + 2] = b.clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Clean dark slate video card thumbnail with centered play badge (fallback when no JPEG thumb exists).
+fn synthesize_video_thumb() -> RgbThumb {
+    const W: usize = 240;
+    const H: usize = 160;
+    let mut rgb = vec![0u8; W * H * 3];
+    for y in 0..H {
+        let fy = y as f32 / (H - 1) as f32;
+        for x in 0..W {
+            let fx = x as f32 / (W - 1) as f32;
+            let off = (y * W + x) * 3;
+            // Subtle dark graphite gradient with tiny Sony Alpha Orange corner warmth
+            let glow = (1.0 - ((fx - 0.5).hypot(fy - 0.5) * 1.4)).clamp(0.0, 1.0);
+            let mut r = 24.0 + 18.0 * glow + 10.0 * (1.0 - fy);
+            let mut g = 26.0 + 16.0 * glow + 6.0 * (1.0 - fy);
+            let mut b = 32.0 + 20.0 * glow + 8.0 * fy;
+            // Subtle 16:9 letterbox / film-sprocket top & bottom bars
+            if y < 14 || y >= H - 14 {
+                r *= 0.45;
+                g *= 0.45;
+                b *= 0.45;
+                if (x + 6) % 24 < 10 && (y >= 4 && y < 10 || y >= H - 10 && y < H - 4) {
+                    r += 34.0;
+                    g += 36.0;
+                    b += 42.0;
+                }
+            }
+            rgb[off] = r.clamp(0.0, 255.0) as u8;
+            rgb[off + 1] = g.clamp(0.0, 255.0) as u8;
+            rgb[off + 2] = b.clamp(0.0, 255.0) as u8;
+        }
+    }
+    let mut img = RgbThumb { w: W, h: H, rgb };
+    overlay_play_badge(&mut img);
+    img
 }
 
 fn sample_bilinear(img: &RgbThumb, sx: f32, sy: f32) -> (f32, f32, f32) {

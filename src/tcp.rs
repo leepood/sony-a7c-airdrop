@@ -163,6 +163,29 @@ pub fn answer_to_template(
     reply
 }
 
+/// Build an RFC 9293 Zero-Window / keepalive probe ACK packet directed from host -> peer.
+pub fn probe_to_peer(
+    template: &[u8; HEADER_TOTAL],
+    host: MacAddr,
+    device: MacAddr,
+    start: u32,
+    answer: u32,
+    window: u16,
+) -> Ipv6Packet {
+    let mut data = template.to_vec();
+    data[4..6].copy_from_slice(&(HEADER as u16).to_be_bytes());
+    data[IP + 12..].copy_from_slice(&[5 << 4, ACK, 0, 0, 0, 0, 0, 0]);
+    let mut probe = Ipv6Packet {
+        src: host,
+        dst: device,
+        data,
+    };
+    set_start(&mut probe, start);
+    set_answer(&mut probe, answer, Some(window));
+    seal(&mut probe);
+    probe
+}
+
 pub fn seal(packet: &mut Ipv6Packet) {
     packet.data[IP + 16..IP + 18].fill(0);
     let s = !sum(packet);

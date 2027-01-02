@@ -113,8 +113,8 @@ def main() -> int:
         print("\nNext steps:")
         print("  1. Eject the SD card safely (diskutil eject) and insert it into your Sony a7C.")
         print("  2. Pull the battery for ~30s for a clean cold boot, then power on and wait ~15s.")
-        print("  3. Go to MENU -> Mods -> enable 'AirDrop'.")
-        print("  4. Enter Playback mode, view any photo, and press Fn!")
+        print("  3. AirDrop auto-enables on boot (FLAG_AUTO_ON) — you can also toggle it in MENU -> Mods.")
+        print("  4. Enter Playback mode, view any photo or video, and press Fn!")
     else:
         print("\nDist folder ready! Copy both 'mods/AirDrop.mod' and 'airdrop/a7c-airdrop' to the SD card root.")
     return 0

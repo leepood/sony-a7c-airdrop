@@ -39,6 +39,11 @@ pub fn shutdown_requested() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub fn request_shutdown() {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "linux")]
 extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
 }

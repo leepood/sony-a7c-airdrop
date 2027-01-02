@@ -1,6 +1,6 @@
 [package]
 name = "a7c-airdrop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "In-camera Apple AirDrop sender for Sony ILCE-7C FW 2.00 (Broadcom BCM4339 / Linux 3.0.27)"
 license = "AGPL-3.0-only"

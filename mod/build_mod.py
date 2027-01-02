@@ -134,6 +134,7 @@ def main() -> int:
         rlc += struct.pack("<I", w)
     rlc += struct.pack("<I", ps.fnv1a_32(rlc))
 
+    expected_flags = ps.FLAG_RELOC | ps.FLAG_AUTO_ON
     blob = ps.pack_smod_v2(
         "AirDrop",
         code,
@@ -141,7 +142,7 @@ def main() -> int:
         off_off=offsym,
         bss_size=0x18000,
         hooks=hooks,
-        flags=ps.FLAG_RELOC,
+        flags=expected_flags,
     ) + rlc
 
     OUT_MOD.write_bytes(blob)
@@ -157,7 +158,7 @@ def verify_smod_blob(blob: bytes, onsym: int, offsym: int, ev_off: int, fs_off: 
     )
     assert magic == ps.SMOD_MAGIC, f"bad magic {hex(magic)}"
     assert ver == 2, f"bad version {ver}"
-    assert flags == ps.FLAG_RELOC, f"unexpected flags {hex(flags)}"
+    assert flags == (ps.FLAG_RELOC | ps.FLAG_AUTO_ON), f"unexpected flags {hex(flags)}"
     assert raw_name.split(b"\x00", 1)[0] == b"AirDrop"
     assert bss_sz == 0x18000
     assert on_off == onsym and (on_off & 1) == 1

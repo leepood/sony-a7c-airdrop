@@ -14,6 +14,7 @@ docker run --rm \
   -v "$ROOT:/src" \
   -v a7c-cargo-cache:/usr/local/cargo/registry \
   -v a7c-cargo-git:/usr/local/cargo/git \
+  -e RUSTFLAGS="-C target-feature=-soft-float,+vfp3d16,-d32,-neon" \
   -w /src \
   "$IMAGE" \
   cargo build --release --target armv7-unknown-linux-musleabi

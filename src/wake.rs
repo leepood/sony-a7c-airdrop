@@ -61,7 +61,10 @@ impl Wake {
         let state = Arc::new(State::default());
         let shared = Arc::clone(&state);
 
-        let thread = std::thread::Builder::new().name("ble-wake".into()).spawn(move || {
+        let thread = std::thread::Builder::new()
+            .name("ble-wake".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
             let ended = || shared.end.load(SeqCst);
             let stopped = || shared.stopped.load(SeqCst);
             let sleep = |dur: Duration| {

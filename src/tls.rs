@@ -94,13 +94,124 @@ fn client_config() -> Result<Arc<ClientConfig>> {
     Ok(config)
 }
 
-pub fn open(address: SocketAddr, timeout: Duration) -> Result<Stream> {
-    let config = client_config()?;
+#[cfg(target_os = "linux")]
+fn connect_cancellable(
+    address: SocketAddr,
+    timeout: Duration,
+    is_cancelled: &mut dyn FnMut() -> bool,
+) -> Result<TcpStream> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let deadline = std::time::Instant::now() + timeout;
+    let domain = match address {
+        SocketAddr::V6(_) => libc::AF_INET6,
+        SocketAddr::V4(_) => libc::AF_INET,
+    };
+    // SAFETY: creating a non-blocking TCP socket.
+    let raw = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: raw is a newly created valid fd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
+    let rc = match address {
+        SocketAddr::V6(v6) => {
+            let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = v6.port().to_be();
+            sin6.sin6_flowinfo = v6.flowinfo();
+            sin6.sin6_addr.s6_addr = v6.ip().octets();
+            sin6.sin6_scope_id = v6.scope_id();
+            unsafe {
+                libc::connect(
+                    raw,
+                    (&sin6 as *const libc::sockaddr_in6).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        }
+        SocketAddr::V4(v4) => {
+            let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = v4.port().to_be();
+            sin.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+            unsafe {
+                libc::connect(
+                    raw,
+                    (&sin as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+        }
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(err.into());
+        }
+        loop {
+            anyhow::ensure!(!is_cancelled(), "已取消");
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                anyhow::bail!("connection timed out");
+            }
+            let slice_ms = rem.as_millis().min(200) as i32;
+            let mut pfd = libc::pollfd {
+                fd: raw,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&mut pfd, 1, slice_ms) };
+            if prc < 0 {
+                let pe = std::io::Error::last_os_error();
+                if pe.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(pe.into());
+            }
+            if prc > 0 {
+                let mut so_err: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let grc = unsafe {
+                    libc::getsockopt(
+                        raw,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut so_err as *mut libc::c_int).cast(),
+                        &mut len,
+                    )
+                };
+                if grc < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                if so_err != 0 {
+                    return Err(std::io::Error::from_raw_os_error(so_err).into());
+                }
+                break;
+            }
+        }
+    }
+    let sock: TcpStream = fd.into();
+    sock.set_nonblocking(false)?;
+    Ok(sock)
+}
+
+pub fn open_cancellable(
+    address: SocketAddr,
+    timeout: Duration,
+    is_cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Stream> {
+    let config = client_config()?;
+    let deadline = std::time::Instant::now() + timeout;
+
+    #[cfg(target_os = "linux")]
+    let mut socket = connect_cancellable(address, timeout, is_cancelled)?;
+    #[cfg(not(target_os = "linux"))]
     let mut socket = TcpStream::connect_timeout(&address, timeout)?;
+
     socket.set_nodelay(true)?;
-    socket.set_read_timeout(Some(timeout))?;
-    socket.set_write_timeout(Some(timeout))?;
+    socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+    socket.set_write_timeout(Some(Duration::from_millis(200)))?;
 
     // Isolate TLS session tickets per peer IPv6 address so cached PSK tickets from
     // one Apple device (e.g. iPhone) are never sent to another (e.g. Mac Studio).
@@ -117,8 +228,24 @@ pub fn open(address: SocketAddr, timeout: Duration) -> Result<Stream> {
     let server_name = ServerName::try_from(host)?;
     let mut conn = ClientConnection::new(config, server_name)?;
     while conn.is_handshaking() {
-        conn.complete_io(&mut socket)?;
+        anyhow::ensure!(!is_cancelled(), "已取消");
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("TLS handshake timed out");
+        }
+        match conn.complete_io(&mut socket) {
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(err) => return Err(err.into()),
+        }
     }
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
     if let Some(cs) = conn.negotiated_cipher_suite() {
         eprintln!("[tls] connected {address} cipher={:?}", cs.suite());
     }

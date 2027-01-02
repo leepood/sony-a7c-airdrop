@@ -208,8 +208,10 @@ fn poll_client_cancel_open(fd: RawFd, rx_buf: &mut Vec<u8>) -> bool {
     false
 }
 
-/// Non-blocking check whether client closed the socket while waiting for `/Ask` (before `READY`).
-fn client_closed_while_asking(fd: RawFd) -> bool {
+/// Non-blocking check whether the client disconnected (`POLLHUP` / `POLLERR` / EOF).
+/// Safe to call during all transfer phases: Linux `unix_poll` raises `POLLHUP` immediately
+/// on peer `close()` even when unread bytes remain in the kernel receive queue.
+fn client_disconnected(fd: RawFd, check_eof_peek: bool) -> bool {
     if crate::shutdown_requested() {
         return true;
     }
@@ -223,8 +225,11 @@ fn client_closed_while_asking(fd: RawFd) -> bool {
     if rc <= 0 {
         return false;
     }
-    if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
         return true;
+    }
+    if !check_eof_peek {
+        return false;
     }
     // Peek without consuming any buffered bytes: 0 means client closed fd.
     let mut b = [0u8; 1];
@@ -237,13 +242,7 @@ fn client_closed_while_asking(fd: RawFd) -> bool {
             libc::MSG_PEEK | libc::MSG_DONTWAIT,
         )
     };
-    if n == 0 {
-        return true;
-    }
-    if n < 0 && (pfd.revents & libc::POLLHUP) != 0 {
-        return true;
-    }
-    false
+    n == 0
 }
 
 fn validate_file_name(name: &str) -> Result<()> {
@@ -269,15 +268,20 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
         send_line(&mut stream, "PONG")?;
         return Ok(());
     }
+    if cmd == "QUIT" {
+        let _ = send_line(&mut stream, "BYE");
+        crate::request_shutdown();
+        return Ok(());
+    }
 
-    let cmd_parts: Vec<&str> = cmd.split_whitespace().collect();
-    if cmd_parts.is_empty() || cmd_parts[0] != "BROWSE" || cmd_parts.len() > 2 {
+    let cmd_parts: Vec<&str> = cmd.splitn(4, ' ').collect();
+    if cmd_parts.is_empty() || cmd_parts[0] != "BROWSE" {
         let _ = send_line(&mut stream, "ERR expected BROWSE");
         return Ok(());
     }
 
     let channel_mode = match cmd_parts.get(1).copied() {
-        None | Some("auto") => cfg.default_channel,
+        None | Some("") | Some("auto") => cfg.default_channel,
         Some("6") => ChannelMode::Fixed(6),
         Some("44") => ChannelMode::Fixed(44),
         Some("149") => ChannelMode::Fixed(149),
@@ -286,6 +290,30 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
             return Ok(());
         }
     };
+
+    let fast_requested = cmd_parts.get(2).copied() == Some("fast");
+    let explicit_pref_name = cmd_parts
+        .get(3)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let mut pref_target = wifi::load_last_target();
+    if let Some(req_name) = explicit_pref_name {
+        let matches_cached = pref_target
+            .as_ref()
+            .is_some_and(|t| t.name.eq_ignore_ascii_case(req_name));
+        if !matches_cached {
+            pref_target = Some(wifi::LastTarget {
+                mac: None,
+                channel: 0,
+                devclass: 0,
+                awdl_name: String::new(),
+                name: req_name.to_string(),
+            });
+        }
+    }
+    let mut fast_auto = fast_requested && pref_target.is_some();
+    let mut focused_only = fast_auto;
 
     let opts = Options {
         iface: cfg.iface.clone(),
@@ -314,12 +342,15 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
         }
     };
 
-    if send_line(
-        &mut stream,
-        &format!("STATUS 正在搜索附近设备 (信道 {})...", session.channel),
-    )
-    .is_err()
-    {
+    let init_status = if let Some(ref pref) = pref_target.as_ref().filter(|_| fast_auto) {
+        format!(
+            "STATUS 正在快速搜索「{}」(信道 {})...",
+            pref.name, session.channel
+        )
+    } else {
+        format!("STATUS 正在搜索附近设备 (信道 {})...", session.channel)
+    };
+    if send_line(&mut stream, &init_status).is_err() {
         drop(stream);
         let _ = session.close();
         return Ok(());
@@ -329,13 +360,28 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
     let mut found: Vec<DiscoveredDevice> = Vec::new();
     let candidates = wifi::auto_channel_order();
     let mut ch_started = Instant::now();
+    let fast_started = Instant::now();
+    const FAST_FOCUS_TIMEOUT: Duration = Duration::from_secs(5);
 
     let action = loop {
         if crate::shutdown_requested() {
             break None;
         }
 
-        // 1. Trigger /Discover for any eligible valid AWDL peer (propagate link thread errors!)
+        // Auto-widen from focused fast-target search to all devices if target wasn't found in 5s
+        if fast_auto && fast_started.elapsed() >= FAST_FOCUS_TIMEOUT {
+            fast_auto = false;
+            focused_only = false;
+            let _ = send_line(&mut stream, "FAST_FALLBACK");
+            if let Some(ref pref) = pref_target {
+                let _ = send_line(
+                    &mut stream,
+                    &format!("STATUS 未发现「{}」，已展开附近设备...", pref.name),
+                );
+            }
+        }
+
+        // 1. Trigger /Discover for any eligible valid AWDL peer (priority-ordered for last target!)
         let peers = match session.link.peers() {
             Ok(p) => p,
             Err(err) => {
@@ -346,7 +392,8 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
                 return Err(err);
             }
         };
-        pool.schedule(&session.link, &peers);
+        let snaps = session.link.snapshots();
+        pool.schedule_prioritized(&session.link, &peers, &snaps, pref_target.as_ref(), focused_only);
 
         // 2. Collect completed /Discover results
         for (mac, res, dt) in pool.drain_ready() {
@@ -358,9 +405,11 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
                         dt.as_secs_f32()
                     );
                     wifi::save_cached_channel(session.channel);
-                    if !found.iter().any(|d| d.mac == mac) {
+                    let clean_name = name.replace(['\r', '\n'], " ");
+                    let dev_idx = if let Some(existing) = found.iter().position(|d| d.mac == mac) {
+                        existing
+                    } else {
                         let idx = found.len();
-                        let clean_name = name.replace(['\r', '\n'], " ");
                         found.push(DiscoveredDevice {
                             mac,
                             name: clean_name.clone(),
@@ -370,6 +419,24 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
                             drop(stream);
                             let _ = session.close();
                             return Ok(());
+                        }
+                        idx
+                    };
+                    if fast_auto {
+                        if let Some(ref pref) = pref_target {
+                            if clean_name.eq_ignore_ascii_case(&pref.name) {
+                                fast_auto = false;
+                                focused_only = false;
+                                eprintln!(
+                                    "[daemon] FAST_MATCH idx={dev_idx} \"{clean_name}\" ({mac})"
+                                );
+                                if send_line(&mut stream, &format!("FAST_MATCH {dev_idx}")).is_err()
+                                {
+                                    drop(stream);
+                                    let _ = session.close();
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                 }
@@ -398,10 +465,15 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
                     session = new_sess;
                     pool.reset();
                     ch_started = Instant::now();
-                    let _ = send_line(
-                        &mut stream,
-                        &format!("STATUS 正在搜索附近设备 (信道 {})...", session.channel),
-                    );
+                    let st_msg = if let Some(ref pref) = pref_target.as_ref().filter(|_| fast_auto) {
+                        format!(
+                            "STATUS 正在快速搜索「{}」(信道 {})...",
+                            pref.name, session.channel
+                        )
+                    } else {
+                        format!("STATUS 正在搜索附近设备 (信道 {})...", session.channel)
+                    };
+                    let _ = send_line(&mut stream, &st_msg);
                 }
                 Err(err) => {
                     let msg = format!("{err:#}").replace(['\r', '\n'], " ");
@@ -415,6 +487,15 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
         if let Some(pos) = rx_buf.iter().position(|&b| b == b'\n') {
             let first = String::from_utf8_lossy(&rx_buf[..pos]).trim().to_string();
             rx_buf.drain(..=pos);
+            if first == "ALL" {
+                fast_auto = false;
+                focused_only = false;
+                let _ = send_line(
+                    &mut stream,
+                    &format!("STATUS 正在搜索附近设备 (信道 {})...", session.channel),
+                );
+                continue;
+            }
             break Some(first);
         }
 
@@ -454,6 +535,15 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
                     if let Some(pos) = rx_buf.iter().position(|&b| b == b'\n') {
                         let first = String::from_utf8_lossy(&rx_buf[..pos]).trim().to_string();
                         rx_buf.drain(..=pos);
+                        if first == "ALL" {
+                            fast_auto = false;
+                            focused_only = false;
+                            let _ = send_line(
+                                &mut stream,
+                                &format!("STATUS 正在搜索附近设备 (信道 {})...", session.channel),
+                            );
+                            continue;
+                        }
                         break Some(first);
                     }
                     if rx_buf.len() > MAX_CMD_LINE {
@@ -543,12 +633,13 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
             let hparts: Vec<&str> = hline.trim_end_matches(['\r', '\n']).split_whitespace().collect();
             if hparts.len() == 2 && hparts[0] == "HEAD" {
                 let hlen: usize = hparts[1].parse().context("bad HEAD length")?;
-                ensure!(hlen <= 65536, "HEAD length {hlen} exceeds 64 KiB");
+                ensure!(hlen <= 384 * 1024, "HEAD length {hlen} exceeds 384 KiB");
+                let mut hbuf = vec![0u8; hlen];
                 if hlen > 0 {
-                    let mut hbuf = vec![0u8; hlen];
                     chained.read_exact(&mut hbuf)?;
-                    let first_size = entries.first().map_or(0, |e| e.size);
-                    file_icon = airdrop::extract_exif_jpeg_thumb(&hbuf, first_size);
+                }
+                if let Some(first) = entries.first() {
+                    file_icon = airdrop::extract_media_thumb_jp2(&first.name, &hbuf, first.size);
                 }
             } else if hparts.len() == 2 && hparts[0] == "HEADS" {
                 let hcnt: usize = hparts[1].parse().context("bad HEADS count")?;
@@ -565,12 +656,13 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
                         bail!("expected HEAD <len>, got: {}", sub.trim());
                     }
                     let hlen: usize = sp[1].parse().context("bad HEAD length")?;
-                    ensure!(hlen <= 65536, "HEAD length {hlen} exceeds 64 KiB");
+                    ensure!(hlen <= 384 * 1024, "HEAD length {hlen} exceeds 384 KiB");
+                    let mut hbuf = vec![0u8; hlen];
                     if hlen > 0 {
-                        let mut hbuf = vec![0u8; hlen];
                         chained.read_exact(&mut hbuf)?;
-                        let fsize = entries.get(idx).map_or(0, |e| e.size);
-                        if let Some(rgb) = airdrop::decode_exif_thumb_rgb(&hbuf, fsize) {
+                    }
+                    if let Some(entry) = entries.get(idx) {
+                        if let Some(rgb) = airdrop::decode_media_thumb_rgb(&entry.name, &hbuf, entry.size) {
                             thumbs.push(rgb);
                         }
                     }
@@ -584,9 +676,14 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
             if let Some(ref w) = s.wake {
                 w.hold();
             }
-            session = Some(s.maybe_upgrade_to_5g(&opts, dev.mac, |msg| {
-                let _ = send_line(&mut stream, &format!("STATUS {msg}"));
-            })?);
+            session = Some(s.maybe_upgrade_to_5g(
+                &opts,
+                dev.mac,
+                |msg| {
+                    let _ = send_line(&mut stream, &format!("STATUS {msg}"));
+                },
+                || client_disconnected(client_fd, false),
+            )?);
         }
         let sess = session.as_ref().context("AWDL session unavailable")?;
         sess.link.keep_awake(dev.mac);
@@ -621,19 +718,23 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
                     done,
                     total,
                     kbps,
+                    eta_secs,
                 } => {
-                    if pct != last_pct
-                        && (pct == 100 || last_emit.elapsed() >= Duration::from_millis(250))
-                    {
+                    let elapsed = last_emit.elapsed();
+                    let should_emit = (pct == 100 && pct != last_pct)
+                        || (pct != last_pct && elapsed >= Duration::from_millis(250))
+                        || elapsed >= Duration::from_millis(500);
+                    if should_emit {
                         last_pct = pct;
                         last_emit = Instant::now();
                         send_line(
                             &mut stream,
-                            &format!("PROGRESS {pct} {done} {total} {:.0}", kbps),
+                            &format!("PROGRESS {pct} {done} {total} {:.0} {eta_secs}", kbps),
                         )?;
                     }
                     Ok(())
                 }
+                TransferEvent::Saving => send_line(&mut stream, "STATUS 等待对方保存..."),
             },
             |emit| {
                 archive::stream_write_from_reader(&entries, &mut chained, emit)?;
@@ -641,16 +742,22 @@ fn handle_client(mut stream: UnixStream, cfg: &DaemonConfig) -> Result<()> {
                 Ok(())
             },
             || {
-                if !accepted_for_cancel.load(Ordering::SeqCst)
-                    || upload_read_done_for_cancel.load(Ordering::SeqCst)
-                {
-                    client_closed_while_asking(client_fd)
-                } else {
-                    // While reading raw file bytes from client, EOF on chained aborts stream_write_from_reader.
-                    crate::shutdown_requested()
-                }
+                let peek_eof = !accepted_for_cancel.load(Ordering::SeqCst)
+                    || upload_read_done_for_cancel.load(Ordering::SeqCst);
+                client_disconnected(client_fd, peek_eof)
             },
         )?;
+        // Remember successful receiver (MAC, 5G channel, AWDL name, devclass, display name)
+        // for ultra-fast priority discovery & 1-click reconnect on subsequent sends!
+        let snaps_end = sess.link.snapshots();
+        let snap = snaps_end.iter().find(|s| s.mac == dev.mac);
+        wifi::save_last_target(&wifi::LastTarget {
+            mac: Some(dev.mac),
+            channel: sess.channel,
+            devclass: snap.map_or(0, |s| s.devclass),
+            awdl_name: snap.map(|s| s.name.clone()).unwrap_or_default(),
+            name: dev.name.clone(),
+        });
         send_line(&mut stream, "DONE")?;
         Ok(())
     })();

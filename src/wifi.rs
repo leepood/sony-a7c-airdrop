@@ -7,6 +7,7 @@
 //!   and Broadcom low-latency TX tuning (`mpc 0`, `PM 0`, `frameburst 1`, `srl 2`, `lrl 2`).
 
 use anyhow::{bail, Result};
+use owly_awdl::MacAddr;
 use std::{
     path::Path,
     process::{Command, Stdio},
@@ -22,6 +23,17 @@ const SNDCMD: &str = "/usr/bin/sndcmd.elf";
 const BUSYBOX: &str = "/bin/busybox";
 
 pub const LAST_CH_FILE: &str = "/tmp_network/airdrop/last_ch";
+pub const LAST_TARGET_FILE: &str = "/tmp_network/airdrop/last_target";
+const RWLAN_OWNED_FILE: &str = "/tmp_network/airdrop/rwlan_owned";
+
+#[derive(Clone, Debug)]
+pub struct LastTarget {
+    pub mac: Option<MacAddr>,
+    pub channel: u8,
+    pub devclass: u8,
+    pub awdl_name: String,
+    pub name: String,
+}
 
 pub struct WifiSession {
     iface: String,
@@ -31,14 +43,19 @@ pub struct WifiSession {
 impl WifiSession {
     /// Ensure `wlan0` is up (calling Sony `R_WLAN` IPC `0x1000` if absent).
     pub fn ensure_up(iface: &str) -> Result<Self> {
-        let mut started_by_us = false;
+        let mut started_by_us = Path::new(RWLAN_OWNED_FILE).exists();
         if !iface_exists(iface) {
             eprintln!("[wifi] {iface} absent; starting Sony R_WLAN (0x1000)...");
+            if let Some(parent) = Path::new(RWLAN_OWNED_FILE).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(RWLAN_OWNED_FILE, b"1");
             let _ = run_quiet(SNDCMD, &["--sync", "0xA503FB", "d:0x1000"]);
             if !wait_for_iface(iface, Duration::from_secs(5)) {
                 eprintln!("[wifi] retrying via Wltestcmd IPC (0x1011)...");
                 let _ = run_quiet(SNDCMD, &["--sync", "0xA503FB", "d:0x1011", "d:0x0000", "d:0x0000"]);
                 if !wait_for_iface(iface, Duration::from_secs(5)) {
+                    let _ = std::fs::remove_file(RWLAN_OWNED_FILE);
                     bail!("{iface} did not appear after Sony R_WLAN start");
                 }
             }
@@ -212,11 +229,17 @@ impl Drop for WifiSession {
         if self.started_by_us {
             eprintln!("[wifi] Stopping Sony R_WLAN (0x1001)...");
             let _ = run_quiet(SNDCMD, &["--sync", "0xA503FB", "d:0x1001"]);
+            let _ = std::fs::remove_file(RWLAN_OWNED_FILE);
         }
     }
 }
 
 pub fn load_cached_channel() -> Option<u8> {
+    if let Some(t) = load_last_target() {
+        if t.channel == 44 || t.channel == 149 {
+            return Some(t.channel);
+        }
+    }
     let txt = std::fs::read_to_string(LAST_CH_FILE).ok()?;
     match txt.trim().parse::<u8>().ok()? {
         ch @ (44 | 149) => Some(ch),
@@ -233,6 +256,73 @@ pub fn save_cached_channel(ch: u8) {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(LAST_CH_FILE, format!("{ch}\n"));
+}
+
+fn parse_mac_str(s: &str) -> Option<MacAddr> {
+    let mut b = [0u8; 6];
+    let mut i = 0;
+    for part in s.split(':') {
+        if i >= 6 {
+            return None;
+        }
+        b[i] = u8::from_str_radix(part, 16).ok()?;
+        i += 1;
+    }
+    if i == 6 { Some(MacAddr(b)) } else { None }
+}
+
+/// Load last successful AirDrop receiver cache (`mac\tch\tdevclass\tawdl_name\tdisplay_name`).
+pub fn load_last_target() -> Option<LastTarget> {
+    let txt = std::fs::read_to_string(LAST_TARGET_FILE).ok()?;
+    let line = txt.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut parts = line.splitn(5, '\t');
+    let mac_s = parts.next()?.trim();
+    let ch_s = parts.next()?.trim();
+    let cls_s = parts.next()?.trim();
+    let awdl_s = parts.next()?.trim();
+    let name_s = parts.next()?.trim();
+    if name_s.is_empty() {
+        return None;
+    }
+    let mac = parse_mac_str(mac_s);
+    let channel = match ch_s.parse::<u8>().ok().unwrap_or(0) {
+        c @ (44 | 149) => c,
+        _ => 0,
+    };
+    let devclass = cls_s.parse::<u8>().ok().unwrap_or(0);
+    Some(LastTarget {
+        mac,
+        channel,
+        devclass,
+        awdl_name: awdl_s.to_string(),
+        name: name_s.to_string(),
+    })
+}
+
+/// Persist last successful AirDrop receiver atomically in `/tmp_network/airdrop/last_target`.
+pub fn save_last_target(target: &LastTarget) {
+    if target.name.trim().is_empty() {
+        return;
+    }
+    if let Some(parent) = Path::new(LAST_TARGET_FILE).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ch = if target.channel == 44 || target.channel == 149 {
+        target.channel
+    } else {
+        0
+    };
+    let mac_s = target.mac.map(|m| m.to_string()).unwrap_or_default();
+    let clean_awdl = target.awdl_name.replace(['\t', '\r', '\n'], " ");
+    let clean_name = target.name.replace(['\t', '\r', '\n'], " ");
+    let body = format!("{mac_s}\t{ch}\t{}\t{clean_awdl}\t{clean_name}\n", target.devclass);
+    let tmp = format!("{LAST_TARGET_FILE}.tmp");
+    if std::fs::write(&tmp, body.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, LAST_TARGET_FILE);
+    }
 }
 
 /// Ordered candidate channels for auto-detection: cached first (if any), then 149 -> 44 -> 6.

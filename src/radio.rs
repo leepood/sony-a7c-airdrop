@@ -108,8 +108,13 @@ impl Radio {
         const NLM_F_ACK: u16 = 4;
         let register = message(family, REGISTER_FRAME, NLM_F_ACK, &wanted);
         sys::send(&actions, &register).context("send NL80211_CMD_REGISTER_FRAME")?;
+        let reg_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
         let err_code = loop {
-            let answer = recv_blocking(&actions, &mut block, 1000)
+            let rem_ms = reg_deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as i32;
+            anyhow::ensure!(rem_ms > 0, "timed out waiting for NL80211_CMD_REGISTER_FRAME ACK");
+            let answer = recv_blocking(&actions, &mut block, rem_ms)
                 .context("wait for NL80211_CMD_REGISTER_FRAME ACK")?;
             let msg_type = u16::from_ne_bytes(
                 answer
@@ -384,16 +389,33 @@ fn read_mac(iface: &str) -> Result<MacAddr> {
 }
 
 fn recv_blocking<'a>(sock: &OwnedFd, buf: &'a mut [u8], timeout_ms: i32) -> Result<&'a [u8]> {
-    let mut pfd = libc::pollfd {
-        fd: sock.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: pfd is a valid single pollfd struct.
-    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-    anyhow::ensure!(rc > 0, "timed out waiting for netlink reply (rc={rc})");
-    sys::receive(sock, buf)?
-        .context("empty netlink reply")
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(0) as u64);
+    loop {
+        let rem_ms = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: sock.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pfd is a valid single pollfd struct.
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!("timed out waiting for netlink reply (EINTR)");
+                }
+                continue;
+            }
+            return Err(err.into());
+        }
+        anyhow::ensure!(rc > 0, "timed out waiting for netlink reply (rc={rc})");
+        return sys::receive(sock, buf)?.context("empty netlink reply");
+    }
 }
 
 fn build_actframe_into(
